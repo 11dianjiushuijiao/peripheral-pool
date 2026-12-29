@@ -1,0 +1,671 @@
+--- ../baseline-b2r/scope_remote_agent.c	2026-12-27 19:07:42.910649386 +0800
++++ scope_remote_agent.c	2026-12-27 20:01:27.914731753 +0800
+@@ -24,7 +24,19 @@
+ #include <sys/random.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
++#include <time.h>
+ #include <unistd.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#define AGENT_RX_RING      16U
++#define AGENT_MAX_INFLIGHT  8U
++#define AGENT_TX_RING      16U
++#define AGENT_SYNC_TX_SLOT  8U
++#define AGENT_WORKERS       8U
++#define AGENT_WR_TYPE_MASK  0xF0000ULL
++#define AGENT_WR_RDMA_WRITE 0x10000ULL
++#define AGENT_WR_IO_SEND    0x20000ULL
++#define AGENT_WR_SYNC_SEND  0x30000ULL
+ 
+ #define AGENT_DEFAULT_SERVICE "7471"
+ #define AGENT_DEFAULT_STAGING (4U * 1024U * 1024U)
+@@ -61,8 +73,40 @@
+     struct ibv_mr *rx_mr;
+     struct ibv_mr *tx_mr;
+     struct ibv_mr *staging_mr;
++    struct scope_remote_message *rx_ring;
+     struct scope_remote_message *rx;
++    uint32_t rx_slot;
++    struct scope_remote_message *tx_ring;
+     struct scope_remote_message *tx;
++    uint32_t pending_write_wcs;
++    uint64_t last_active_ns;
++    size_t slot_stride;
++    struct {
++        bool in_use;
++        uint64_t request_id;
++        uint32_t qid;
++        uint16_t cid;
++        uint32_t data_len;
++        uint64_t offset;
++        uint32_t segment_count;
++        struct scope_remote_segment segments[SCOPE_REMOTE_MAX_SEGMENTS];
++        uint16_t status;
++        uint32_t transferred;
++        uint32_t pending_write_wcs;
++    } io_slots[AGENT_MAX_INFLIGHT];
++    uint32_t active_io_slots;
++    pthread_mutex_t io_mtx;
++    pthread_cond_t work_cv;
++    uint32_t work_q[AGENT_MAX_INFLIGHT * 2];
++    uint32_t work_head;
++    uint32_t work_tail;
++    uint32_t done_q[AGENT_MAX_INFLIGHT * 2];
++    uint32_t done_head;
++    uint32_t done_tail;
++    _Atomic uint32_t done_count;
++    bool stop_workers;
++    bool workers_started;
++    pthread_t workers[AGENT_WORKERS];
+     void *staging;
+     int ns_fd;
+     int ctrl_fd;
+@@ -178,9 +222,18 @@
+            (!opt->pool_socket || opt->staging_size >= SCOPE_POOL_MAX_IO);
+ }
+ 
+-static int poll_wc(struct ibv_cq *cq, enum ibv_wc_opcode expected)
++static inline uint64_t agent_now_ns(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
++}
++
++static int poll_wc_ex(struct agent_state *s, struct ibv_cq *cq,
++                      enum ibv_wc_opcode expected, uint64_t *wr_id_out)
+ {
+     struct ibv_wc wc;
++    unsigned idle_iters = 0;
+ 
+     for (;;) {
+         int ret = ibv_poll_cq(cq, 1, &wc);
+@@ -189,34 +242,68 @@
+             return -1;
+         }
+         if (!ret) {
+-            usleep(20);
++            if ((++idle_iters & 63U) == 0U) {
++                uint64_t idle_ns = agent_now_ns() - s->last_active_ns;
++                if (idle_ns >= 20000000ULL) {
++                    usleep(150);
++                } else if (idle_ns >= 2000000ULL) {
++                    usleep(20);
++                }
++            }
++#if defined(__x86_64__) || defined(__i386__)
++            __builtin_ia32_pause();
++#endif
+             continue;
+         }
++        s->last_active_ns = agent_now_ns();
+         if (wc.status != IBV_WC_SUCCESS || wc.opcode != expected) {
+             fprintf(stderr, "RDMA completion failed: opcode=%u status=%s\n",
+                     wc.opcode, ibv_wc_status_str(wc.status));
+             return -1;
+         }
++        if (wr_id_out) {
++            *wr_id_out = wc.wr_id;
++        }
+         return 0;
+     }
+ }
+ 
+-static int post_recv(struct agent_state *s)
++static int post_recv_slot(struct agent_state *s, uint32_t slot)
+ {
+-    memset(s->rx, 0, sizeof(*s->rx));
+-    return rdma_post_recv(s->id, s->rx, s->rx, sizeof(*s->rx), s->rx_mr);
++    struct scope_remote_message *msg = &s->rx_ring[slot];
++    return rdma_post_recv(s->id, (void *)(uintptr_t)slot, msg,
++                          sizeof(*msg), s->rx_mr);
+ }
+ 
+-static int wait_recv(struct agent_state *s)
++static int post_recv_all(struct agent_state *s)
+ {
+-    return poll_wc(s->id->recv_cq, IBV_WC_RECV);
++    for (uint32_t i = 0; i < AGENT_RX_RING; i++) {
++        if (post_recv_slot(s, i)) {
++            return -1;
++        }
++    }
++    return 0;
++}
++
++static int __attribute__((unused)) wait_recv(struct agent_state *s)
++{
++    uint64_t slot = 0;
++    if (poll_wc_ex(s, s->id->recv_cq, IBV_WC_RECV, &slot)) {
++        return -1;
++    }
++    if (slot >= AGENT_RX_RING) {
++        return -1;
++    }
++    s->rx_slot = (uint32_t)slot;
++    s->rx = &s->rx_ring[slot];
++    return 0;
+ }
+ 
+ static void init_response(struct agent_state *s, uint16_t opcode,
+                           uint64_t request_id, uint32_t payload_len,
+                           int32_t status)
+ {
+-    memset(s->tx, 0, sizeof(*s->tx));
++    memset(s->tx, 0, sizeof(s->tx->hdr) + payload_len);
+     s->tx->hdr.magic = htole32(SCOPE_REMOTE_MAGIC);
+     s->tx->hdr.major = htole16(SCOPE_REMOTE_PROTO_MAJOR);
+     s->tx->hdr.minor = htole16(s->peer_minor);
+@@ -228,17 +315,31 @@
+     s->tx->hdr.status = htole32(status);
+ }
+ 
++static int drain_pending_writes(struct agent_state *s)
++{
++    while (s->pending_write_wcs > 0) {
++        if (poll_wc_ex(s, s->id->send_cq, IBV_WC_RDMA_WRITE, NULL)) {
++            return -1;
++        }
++        s->pending_write_wcs--;
++    }
++    return 0;
++}
++
+ static int send_response(struct agent_state *s, size_t payload_len)
+ {
+     size_t length = sizeof(s->tx->hdr) + payload_len;
+ 
+     if (s->control_send) return s->control_send(s, payload_len);
+ 
+-    if (rdma_post_send(s->id, s->tx, s->tx, length, s->tx_mr,
++    if (rdma_post_send(s->id, (void *)(uintptr_t)AGENT_WR_SYNC_SEND, s->tx, length, s->tx_mr,
+                        IBV_SEND_SIGNALED)) {
+         return -1;
+     }
+-    return poll_wc(s->id->send_cq, IBV_WC_SEND);
++    if (drain_pending_writes(s)) {
++        return -1;
++    }
++    return poll_wc_ex(s, s->id->send_cq, IBV_WC_SEND, NULL);
+ }
+ 
+ static bool validate_header(struct agent_state *s,
+@@ -289,8 +390,11 @@
+     if (ibv_post_send(s->id->qp, &wr, &bad)) {
+         return -1;
+     }
+-    return poll_wc(s->id->send_cq,
+-                   write_to_peer ? IBV_WC_RDMA_WRITE : IBV_WC_RDMA_READ);
++    if (write_to_peer) {
++        s->pending_write_wcs++;
++        return 0;
++    }
++    return poll_wc_ex(s, s->id->send_cq, IBV_WC_RDMA_READ, NULL);
+ }
+ 
+ static int transfer_segments(struct agent_state *s,
+@@ -645,7 +749,7 @@
+     rsp->features = htole64((direct ? SCOPE_REMOTE_DIRECT_FEATURES :
+                             SCOPE_REMOTE_STAGING_FEATURES) |
+                            (pool ? SCOPE_REMOTE_FEATURE_POOL_BIND : 0));
+-    rsp->max_inflight = htole32(1);
++    rsp->max_inflight = htole32(pool ? 1U : AGENT_MAX_INFLIGHT);
+     rsp->max_segments = htole32(SCOPE_REMOTE_MAX_SEGMENTS);
+     return send_response(s, sizeof(*rsp));
+ }
+@@ -680,8 +784,8 @@
+         info->controller_page_size = htole32(4096);
+         info->namespace_blocks = htole64(s->namespace_blocks);
+         info->lba_shift = htole32(s->lba_shift);
+-        info->max_transfer_bytes = htole32(s->opt.pool_socket ? SCOPE_POOL_MAX_IO : s->opt.staging_size);
+-        info->max_inflight = htole32(1);
++        info->max_transfer_bytes = htole32(s->opt.pool_socket ? SCOPE_POOL_MAX_IO : (uint32_t)s->slot_stride);
++        info->max_inflight = htole32(s->opt.pool_socket ? 1U : AGENT_MAX_INFLIGHT);
+         info->device_type = htole32(SCOPE_REMOTE_DEVICE_NVME);
+     }
+     int ret = send_response(s, sizeof(*info));
+@@ -734,53 +838,354 @@
+     return 0;
+ }
+ 
++static void *agent_worker_fn(void *arg)
++{
++    struct agent_state *s = (struct agent_state *)arg;
++    for (;;) {
++        uint32_t idx;
++        pthread_mutex_lock(&s->io_mtx);
++        while (s->work_head == s->work_tail && !s->stop_workers) {
++            pthread_cond_wait(&s->work_cv, &s->io_mtx);
++        }
++        if (s->stop_workers && s->work_head == s->work_tail) {
++            pthread_mutex_unlock(&s->io_mtx);
++            break;
++        }
++        idx = s->work_q[s->work_head % (AGENT_MAX_INFLIGHT * 2U)];
++        s->work_head++;
++        pthread_mutex_unlock(&s->io_mtx);
++
++        void *buf = (uint8_t *)s->staging + (size_t)idx * s->slot_stride;
++        uint32_t data_len = s->io_slots[idx].data_len;
++        uint64_t offset = s->io_slots[idx].offset;
++        uint64_t req_id = s->io_slots[idx].request_id; (void)req_id;
++        P5("pread_enter", 0, 0, 0, req_id);
++        ssize_t ret = pread(s->ns_fd, buf, data_len, (off_t)offset);
++        P5("pread_return", 0, 0, 0, req_id);
++        if (ret == (ssize_t)data_len) {
++            s->io_slots[idx].status = 0;
++            s->io_slots[idx].transferred = data_len;
++        } else {
++            s->io_slots[idx].status = NVME_SC_DATA_XFER;
++            s->io_slots[idx].transferred = 0;
++        }
++
++        pthread_mutex_lock(&s->io_mtx);
++        s->done_q[s->done_tail % (AGENT_MAX_INFLIGHT * 2U)] = idx;
++        s->done_tail++;
++        atomic_fetch_add_explicit(&s->done_count, 1, memory_order_release);
++        pthread_mutex_unlock(&s->io_mtx);
++    }
++    return NULL;
++}
++
++static int drain_async_send_cq(struct agent_state *s, bool *progressed)
++{
++    struct ibv_wc wc;
++    for (;;) {
++        int ret = ibv_poll_cq(s->id->send_cq, 1, &wc);
++        if (ret < 0) return -1;
++        if (ret == 0) return 0;
++        if (wc.status != IBV_WC_SUCCESS) {
++            fprintf(stderr, "RDMA async send WC failed: wr_id=0x%llx opcode=%u status=%s\n",
++                    (unsigned long long)wc.wr_id, wc.opcode, ibv_wc_status_str(wc.status));
++            return -1;
++        }
++        s->last_active_ns = agent_now_ns();
++        *progressed = true;
++        uint64_t kind = wc.wr_id & AGENT_WR_TYPE_MASK;
++        uint32_t idx = (uint32_t)(wc.wr_id & 0xFFFFU);
++        if (kind == AGENT_WR_RDMA_WRITE && idx < AGENT_MAX_INFLIGHT) {
++            if (s->io_slots[idx].pending_write_wcs) {
++                s->io_slots[idx].pending_write_wcs--;
++            }
++        } else if (kind == AGENT_WR_IO_SEND && idx < AGENT_MAX_INFLIGHT) {
++            if (s->io_slots[idx].in_use) {
++                s->io_slots[idx].in_use = false;
++                if (s->active_io_slots) {
++                    s->active_io_slots--;
++                }
++            }
++        }
++    }
++}
++
++static int post_async_slot_completion(struct agent_state *s, uint32_t idx)
++{
++    uint8_t *local_base = (uint8_t *)s->staging + (size_t)idx * s->slot_stride;
++    uint16_t status = s->io_slots[idx].status;
++    uint32_t transferred = s->io_slots[idx].transferred;
++
++    if (status == 0 && transferred > 0) {
++        uint32_t seg_off = 0;
++        for (uint32_t i = 0; i < s->io_slots[idx].segment_count; i++) {
++            uint64_t remote_addr = s->io_slots[idx].segments[i].guest_pa;
++            uint32_t length = s->io_slots[idx].segments[i].length;
++            if (remote_addr < s->peer_base || length > s->peer_length ||
++                remote_addr - s->peer_base > s->peer_length - length) {
++                status = NVME_SC_DATA_XFER;
++                transferred = 0;
++                break;
++            }
++            struct ibv_sge sge = {
++                .addr = (uintptr_t)(local_base + seg_off),
++                .length = length,
++                .lkey = s->staging_mr->lkey,
++            };
++            struct ibv_send_wr wr = {
++                .wr_id = AGENT_WR_RDMA_WRITE | idx,
++                .sg_list = &sge,
++                .num_sge = 1,
++                .opcode = IBV_WR_RDMA_WRITE,
++                .send_flags = IBV_SEND_SIGNALED,
++                .wr.rdma = { .remote_addr = remote_addr, .rkey = s->peer_rkey },
++            };
++            struct ibv_send_wr *bad = NULL;
++            if (ibv_post_send(s->id->qp, &wr, &bad)) {
++                return -1;
++            }
++            s->io_slots[idx].pending_write_wcs++;
++            seg_off += length;
++        }
++        P5("read_back_return", 0, 0, 0, s->io_slots[idx].request_id);
++    }
++
++    struct scope_remote_message *msg = &s->tx_ring[idx];
++    struct scope_remote_nvme_complete *cpl = (void *)msg->payload;
++    memset(msg, 0, sizeof(msg->hdr) + sizeof(*cpl));
++    msg->hdr.magic = htole32(SCOPE_REMOTE_MAGIC);
++    msg->hdr.major = htole16(SCOPE_REMOTE_PROTO_MAJOR);
++    msg->hdr.minor = htole16(s->peer_minor);
++    msg->hdr.opcode = htole16(SCOPE_REMOTE_OP_NVME_COMPLETE);
++    msg->hdr.payload_len = htole32(sizeof(*cpl));
++    msg->hdr.session_id = htole64(s->session_id);
++    msg->hdr.request_id = htole64(s->io_slots[idx].request_id);
++    msg->hdr.generation = htole64(s->generation);
++    msg->hdr.status = htole32(0);
++    cpl->result = 0;
++    cpl->sq_head = 0;
++    cpl->sq_id = htole16((uint16_t)s->io_slots[idx].qid);
++    cpl->cid = htole16(s->io_slots[idx].cid);
++    cpl->status = htole16(status);
++    cpl->transferred = htole32(transferred);
++
++    P5("semantic_send", 0, s->io_slots[idx].qid, s->io_slots[idx].cid, s->io_slots[idx].request_id);
++    if (rdma_post_send(s->id, (void *)(uintptr_t)(AGENT_WR_IO_SEND | idx),
++                       msg, sizeof(msg->hdr) + sizeof(*cpl), s->tx_mr,
++                       IBV_SEND_SIGNALED)) {
++        return -1;
++    }
++    return 0;
++}
++
++static int drain_done_queue(struct agent_state *s, bool *progressed)
++{
++    while (atomic_load_explicit(&s->done_count, memory_order_acquire) > 0) {
++        uint32_t idx;
++        pthread_mutex_lock(&s->io_mtx);
++        if (s->done_head == s->done_tail) {
++            pthread_mutex_unlock(&s->io_mtx);
++            break;
++        }
++        idx = s->done_q[s->done_head % (AGENT_MAX_INFLIGHT * 2U)];
++        s->done_head++;
++        atomic_fetch_sub_explicit(&s->done_count, 1, memory_order_relaxed);
++        pthread_mutex_unlock(&s->io_mtx);
++
++        if (post_async_slot_completion(s, idx)) {
++            return -1;
++        }
++        s->last_active_ns = agent_now_ns();
++        *progressed = true;
++    }
++    return 0;
++}
++
++static int drain_all_async_slots(struct agent_state *s)
++{
++    unsigned idle = 0;
++    while (s->active_io_slots > 0) {
++        bool prog = false;
++        if (drain_async_send_cq(s, &prog) || drain_done_queue(s, &prog)) {
++            return -1;
++        }
++        if (!prog) {
++            if ((++idle & 63U) == 0U) {
++                usleep(20);
++            }
++#if defined(__x86_64__) || defined(__i386__)
++            __builtin_ia32_pause();
++#endif
++        } else {
++            idle = 0;
++        }
++    }
++    return 0;
++}
++
++static int try_dispatch_async_read(struct agent_state *s)
++{
++    const struct scope_remote_nvme_submit *req = (const void *)s->rx->payload;
++    if (s->opt.pool_socket || le32toh(s->rx->hdr.payload_len) != sizeof(*req)) {
++        return 0; /* fall back to sync */
++    }
++    uint32_t qid = le32toh(req->qid);
++    if (qid == 0) return 0;
++    const uint8_t *raw = req->command;
++    if (raw[0] != 0x02) return 0; /* only IO READ async */
++    if (le32toh(req->direction) != SCOPE_REMOTE_IO_FROM_DEVICE) return 0;
++
++    uint32_t nsid, data_len = le32toh(req->data_len), seg_cnt = le32toh(req->segment_count);
++    uint64_t slba;
++    uint16_t nlb, cid;
++    memcpy(&cid, raw + 2, sizeof(cid)); cid = le16toh(cid);
++    memcpy(&nsid, raw + 4, sizeof(nsid)); nsid = le32toh(nsid);
++    memcpy(&slba, raw + 40, sizeof(slba)); slba = le64toh(slba);
++    memcpy(&nlb, raw + 48, sizeof(nlb)); nlb = le16toh(nlb);
++    uint64_t expected = ((uint64_t)nlb + 1U) << s->lba_shift;
++    if (nsid != s->opt.namespace_id || expected != data_len ||
++        data_len == 0 || data_len > s->slot_stride ||
++        seg_cnt == 0 || seg_cnt > SCOPE_REMOTE_MAX_SEGMENTS ||
++        slba > (UINT64_MAX >> s->lba_shift) || slba >= s->namespace_blocks ||
++        (uint64_t)nlb + 1U > s->namespace_blocks - slba) {
++        return 0; /* let sync path return exact NVMe error status */
++    }
++
++    int free_idx = -1;
++    for (uint32_t i = 0; i < AGENT_MAX_INFLIGHT; i++) {
++        if (!s->io_slots[i].in_use) {
++            free_idx = (int)i;
++            break;
++        }
++    }
++    if (free_idx < 0) {
++        return 0; /* should not happen under negotiated max_inflight=8; sync fallback drains safely */
++    }
++
++    uint32_t idx = (uint32_t)free_idx;
++    uint32_t total = 0;
++    for (uint32_t i = 0; i < seg_cnt; i++) {
++        s->io_slots[idx].segments[i].guest_pa = le64toh(req->segments[i].guest_pa);
++        s->io_slots[idx].segments[i].length = le32toh(req->segments[i].length);
++        total += s->io_slots[idx].segments[i].length;
++    }
++    if (total != data_len) {
++        return 0;
++    }
++
++    uint64_t req_id = le64toh(s->rx->hdr.request_id);
++    P5("semantic_rx", 0, qid, cid, req_id);
++    s->io_slots[idx].in_use = true;
++    s->io_slots[idx].request_id = req_id;
++    s->io_slots[idx].qid = qid;
++    s->io_slots[idx].cid = cid;
++    s->io_slots[idx].data_len = data_len;
++    s->io_slots[idx].offset = slba << s->lba_shift;
++    s->io_slots[idx].segment_count = seg_cnt;
++    s->io_slots[idx].status = 0;
++    s->io_slots[idx].transferred = 0;
++    s->io_slots[idx].pending_write_wcs = 0;
++    s->active_io_slots++;
++
++    pthread_mutex_lock(&s->io_mtx);
++    s->work_q[s->work_tail % (AGENT_MAX_INFLIGHT * 2U)] = idx;
++    s->work_tail++;
++    pthread_cond_signal(&s->work_cv);
++    pthread_mutex_unlock(&s->io_mtx);
++    return 1;
++}
++
+ static int serve(struct agent_state *s)
+ {
+     bool first = true;
++    unsigned idle_iters = 0;
+ 
+-    if (post_recv(s) || rdma_accept(s->id, NULL)) {
++    s->last_active_ns = agent_now_ns();
++    if (!s->opt.pool_socket) {
++        pthread_mutex_init(&s->io_mtx, NULL);
++        pthread_cond_init(&s->work_cv, NULL);
++        for (uint32_t i = 0; i < AGENT_WORKERS; i++) {
++            if (pthread_create(&s->workers[i], NULL, agent_worker_fn, s)) {
++                return -1;
++            }
++        }
++        s->workers_started = true;
++    }
++    if (post_recv_all(s) || rdma_accept(s->id, NULL)) {
+         return -1;
+     }
++
+     for (;;) {
+-        uint16_t opcode;
+-        int ret;
++        bool progressed = false;
+ 
+-        if (wait_recv(s) || !validate_header(s, s->rx, first)) {
++        if (drain_async_send_cq(s, &progressed) ||
++            drain_done_queue(s, &progressed)) {
+             return -1;
+         }
+-        opcode = le16toh(s->rx->hdr.opcode);
+-        if (first) {
+-            if (opcode != SCOPE_REMOTE_OP_HELLO || handle_hello(s)) {
++
++        /* Drain up to 8 incoming RX messages per pass so batches dispatch immediately! */
++        for (uint32_t burst = 0; burst < AGENT_MAX_INFLIGHT; burst++) {
++            struct ibv_wc wc;
++            int r = ibv_poll_cq(s->id->recv_cq, 1, &wc);
++            if (r < 0) return -1;
++            if (r == 0) break;
++            if (wc.status != IBV_WC_SUCCESS || wc.opcode != IBV_WC_RECV ||
++                wc.wr_id >= AGENT_RX_RING) {
++                fprintf(stderr, "RDMA completion failed: opcode=%u status=%s\n",
++                        wc.opcode, ibv_wc_status_str(wc.status));
+                 return -1;
+             }
+-            first = false;
+-        } else if (opcode == SCOPE_REMOTE_OP_DEVICE_OPEN) {
+-            if (handle_open(s)) {
++            s->last_active_ns = agent_now_ns();
++            progressed = true;
++            s->rx_slot = (uint32_t)wc.wr_id;
++            s->rx = &s->rx_ring[s->rx_slot];
++            if (!validate_header(s, s->rx, first)) {
+                 return -1;
+             }
+-        } else if (opcode == SCOPE_REMOTE_OP_NVME_SUBMIT) {
+-            if (handle_nvme(s)) {
+-                return -1;
++            uint16_t opcode = le16toh(s->rx->hdr.opcode);
++            if (!first && opcode == SCOPE_REMOTE_OP_NVME_SUBMIT &&
++                try_dispatch_async_read(s)) {
++                if (post_recv_slot(s, s->rx_slot)) return -1;
++                continue;
+             }
+-        } else if (opcode == SCOPE_REMOTE_OP_KEEPALIVE) {
+-            init_response(s, SCOPE_REMOTE_OP_KEEPALIVE,
+-                          le64toh(s->rx->hdr.request_id), 0, 0);
+-            if (send_response(s, 0)) {
+-                return -1;
++            /* Synchronous path (HELLO, OPEN, Admin, Flush, Write, Keepalive, Close): drain async slots first. */
++            if (drain_all_async_slots(s)) return -1;
++            if (first) {
++                if (opcode != SCOPE_REMOTE_OP_HELLO || handle_hello(s)) return -1;
++                first = false;
++            } else if (opcode == SCOPE_REMOTE_OP_DEVICE_OPEN) {
++                if (handle_open(s)) return -1;
++            } else if (opcode == SCOPE_REMOTE_OP_NVME_SUBMIT) {
++                if (handle_nvme(s)) return -1;
++            } else if (opcode == SCOPE_REMOTE_OP_KEEPALIVE) {
++                init_response(s, SCOPE_REMOTE_OP_KEEPALIVE,
++                              le64toh(s->rx->hdr.request_id), 0, 0);
++                if (send_response(s, 0)) return -1;
++            } else if (opcode == SCOPE_REMOTE_OP_CLOSE) {
++                return handle_close(s);
++            } else {
++                init_response(s, SCOPE_REMOTE_OP_ERROR,
++                              le64toh(s->rx->hdr.request_id), 0,
++                              SCOPE_REMOTE_STATUS_UNSUPPORTED);
++                if (send_response(s, 0)) return -1;
+             }
+-        } else if (opcode == SCOPE_REMOTE_OP_CLOSE) {
+-            return handle_close(s);
++            if (post_recv_slot(s, s->rx_slot)) return -1;
++        }
++
++        if (progressed) {
++            idle_iters = 0;
+         } else {
+-            init_response(s, SCOPE_REMOTE_OP_ERROR,
+-                          le64toh(s->rx->hdr.request_id), 0,
+-                          SCOPE_REMOTE_STATUS_UNSUPPORTED);
+-            if (send_response(s, 0)) {
+-                return -1;
++            if ((++idle_iters & 63U) == 0U) {
++                uint64_t idle_ns = agent_now_ns() - s->last_active_ns;
++                if (idle_ns >= 20000000ULL) {
++                    usleep(150);
++                } else if (idle_ns >= 2000000ULL) {
++                    usleep(20);
++                }
+             }
+-        }
+-        ret = post_recv(s);
+-        if (ret) {
+-            return -1;
++#if defined(__x86_64__) || defined(__i386__)
++            __builtin_ia32_pause();
++#endif
+         }
+     }
+ }
+@@ -788,6 +1193,18 @@
+ static void cleanup(struct agent_state *s)
+ {
+     bool transport_safe = true;
++    if (s->workers_started) {
++        pthread_mutex_lock(&s->io_mtx);
++        s->stop_workers = true;
++        pthread_cond_broadcast(&s->work_cv);
++        pthread_mutex_unlock(&s->io_mtx);
++        for (uint32_t i = 0; i < AGENT_WORKERS; i++) {
++            pthread_join(s->workers[i], NULL);
++        }
++        pthread_cond_destroy(&s->work_cv);
++        pthread_mutex_destroy(&s->io_mtx);
++        s->workers_started = false;
++    }
+     bool staging_safe = true, tx_safe = true, rx_safe = true;
+     if (s->id) rdma_disconnect(s->id);
+     /* Stop local DMA before removing registrations or acknowledging a pool hold. */
+@@ -807,8 +1224,8 @@
+     /* A failed deregistration is not permission to reuse registered memory.
+      * This process is exiting; retain that allocation for kernel teardown. */
+     if (staging_safe) { free(s->staging); s->staging = NULL; }
+-    if (tx_safe) { free(s->tx); s->tx = NULL; }
+-    if (rx_safe) { free(s->rx); s->rx = NULL; }
++    if (tx_safe) { free(s->tx_ring); s->tx_ring = NULL; s->tx = NULL; }
++    if (rx_safe) { free(s->rx_ring); s->rx_ring = NULL; s->rx = NULL; }
+     s->id = NULL;
+     s->listen_id = NULL;
+ }
+@@ -849,9 +1266,15 @@
+             goto out;
+         }
+     }
+-    s.rx = aligned_alloc(64, sizeof(*s.rx));
+-    s.tx = aligned_alloc(64, sizeof(*s.tx));
+-    if (!s.rx || !s.tx) {
++    s.slot_stride = (s.opt.staging_size / AGENT_MAX_INFLIGHT) & ~4095ULL;
++    if (s.slot_stride < 4096) {
++        fprintf(stderr, "staging_size too small for %u inflight slots\n", AGENT_MAX_INFLIGHT);
++        goto out;
++    }
++    s.rx_ring = aligned_alloc(64, AGENT_RX_RING * sizeof(*s.rx_ring));
++    s.tx_ring = aligned_alloc(64, AGENT_TX_RING * sizeof(*s.tx_ring));
++    s.tx = s.tx_ring ? &s.tx_ring[AGENT_SYNC_TX_SLOT] : NULL;
++    if (!s.rx_ring || !s.tx_ring) {
+         perror("allocate control buffers");
+         goto out;
+     }
+@@ -876,8 +1299,8 @@
+                 ibv_get_device_name(s.id->verbs->device), s.opt.rdma_device);
+         goto out;
+     }
+-    s.rx_mr = rdma_reg_msgs(s.id, s.rx, sizeof(*s.rx));
+-    s.tx_mr = rdma_reg_msgs(s.id, s.tx, sizeof(*s.tx));
++    s.rx_mr = rdma_reg_msgs(s.id, s.rx_ring, AGENT_RX_RING * sizeof(*s.rx_ring));
++    s.tx_mr = rdma_reg_msgs(s.id, s.tx_ring, AGENT_TX_RING * sizeof(*s.tx_ring));
+     s.staging_mr = ibv_reg_mr(s.id->pd, s.staging, s.opt.staging_size,
+                               IBV_ACCESS_LOCAL_WRITE);
+     if (!s.rx_mr || !s.tx_mr || !s.staging_mr) {

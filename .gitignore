@@ -1,0 +1,30 @@
+# Build outputs
+/build/
+/host-b-agent/bin/
+*.o
+*.o.d
+*.ko
+*.mod
+*.mod.c
+*.cmd
+.*.cmd
+modules.order
+Module.symvers
+.tmp_versions/
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+
+# Vivado generated workspace / large binary outputs
+.Xil/
+fpga/farm/fpga/vivado_prj/
+fpga/farm/fpga/vivado_out/
+fpga/logs/
+*.vivado
+*.jou
+*.log
+*.str
+*.dcp
+*.bit

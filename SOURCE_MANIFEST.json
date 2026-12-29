@@ -1,0 +1,118 @@
+{
+  "archived_at": "2026-12-29T10:27:22+08:00",
+  "milestone": "SCOPE P5 Exclusive NVMe (B3 Local + B4 Remote RDMA + xcvu37p Timing Closure)",
+  "sources": {
+    "host_a_base_qemu": "/home/maxiangyu/projects/next/scope-baselines/D3.1-software/qemu",
+    "host_a_p5_overlay": "/home/maxiangyu/projects/next/scope-baselines/P5-min-20261226/proxy",
+    "xdma_driver_active": "/home/maxiangyu/projects/next/scope-baselines/P5-min-20261226/driver-map",
+    "host_b_agent_active": "master15:~/scope-p5-remote/src (10.30.19.15)",
+    "fpga_rtl_source": "/home/maxiangyu/projects/next/scope-baselines/P5-min-20261226/farm",
+    "fpga_xcvu37p_release": "/home/maxiangyu/projects/next/scope-baselines/P5-xcvu37p-20261227"
+  },
+  "clean_build_verified": {
+    "xdma_driver": {
+      "ok": true,
+      "srcversion": "6C44FB8D2A7840D82EA0143"
+    },
+    "host_b_agent": {
+      "ok": true,
+      "targets": [
+        "semantic",
+        "semantic-trace",
+        "shadow",
+        "shadow-trace"
+      ]
+    },
+    "qemu_host_a": {
+      "ok": true,
+      "configure": "--enable-rdma",
+      "linked": [
+        "librdmacm",
+        "libibverbs",
+        "libjson-c"
+      ]
+    }
+  },
+  "key_file_sha256": {
+    "xdma-driver/include/scope_session.h": {
+      "bytes": 629,
+      "sha256": "a335d2b697aba1a90b1aed1a823ff11d96a7f3608d45e1a57fc2db295f805f0d"
+    },
+    "xdma-driver/xdma/scope_session.inc": {
+      "bytes": 10785,
+      "sha256": "53bf9da4b6ea3aac4f8da5b5e7efa45c7d5ca3f2f5b9f6e9dbe15488b3e6f9cc"
+    },
+    "xdma-driver/xdma/libxdma.c": {
+      "bytes": 125844,
+      "sha256": "a219aa4b10ad42e08a77a1ab598247c76d5a174f93975073a61250945058e5b5"
+    },
+    "xdma-driver/xdma/cdev_sgdma.c": {
+      "bytes": 22060,
+      "sha256": "1101d639dbd8c89424b1049883432c151635a2d1d2b087f189c134de7e87f4dc"
+    },
+    "qemu/hw/misc/scope_fpga_vswitch.c": {
+      "bytes": 329136,
+      "sha256": "2e7459c72f2d67a5be19258fdfde37225d4a3f3f9f8762124ae4294a0632f2a3"
+    },
+    "qemu/hw/misc/scope_fpga_vswitch_rdma.c": {
+      "bytes": 38501,
+      "sha256": "c525ec3ba813305cd2b65d0eac32b19ac99d7cbca5931bf65f7b54b652b9ab74"
+    },
+    "qemu/hw/misc/scope_staged.inc": {
+      "bytes": 4779,
+      "sha256": "8fb6a6ca38412f6b63ad30b6544ba44bd5c22685f0bf552d1bd3527ec7fc14ff"
+    },
+    "qemu/hw/misc/p5trace.c": {
+      "bytes": 1702,
+      "sha256": "a6822e25ef5accf4a0349fcbd92804914c8e0eb7f464b4505eb46f40166ac302"
+    },
+    "qemu/include/hw/misc/scope_remote_proto.h": {
+      "bytes": 7291,
+      "sha256": "e51bf8abc4f42790949642c38c490e15f25aee825dd5d749975ee6806fe66fdd"
+    },
+    "host-b-agent/src/scope_remote_agent.c": {
+      "bytes": 46955,
+      "sha256": "c9887e05dc14acb5277dc80299954697855710c920065f37ef63507f005b07e3"
+    },
+    "host-b-agent/src/scope_remote_proto.h": {
+      "bytes": 7291,
+      "sha256": "e51bf8abc4f42790949642c38c490e15f25aee825dd5d749975ee6806fe66fdd"
+    },
+    "fpga/farm/shell/nm37_vu37p/fpga/sources/hdl/recorder/virtual_pcie_switch_proxy.v": {
+      "bytes": 38947,
+      "sha256": "625b9ac5f5177d150fa082361fc45c018a15409275715c7fe7b5097dfc7888a3"
+    },
+    "fpga/farm/fpga/scripts/board/nm37_vu37p.tcl": {
+      "bytes": 49,
+      "sha256": "6df3c37da9ae17eab9982ed70d9ce40f4ee573bda1e2b818f46a653d5f93f94a"
+    },
+    "fpga/farm/shell/nm37_vu37p/fpga/constraints/floorplan.xdc": {
+      "bytes": 799,
+      "sha256": "8db81f3467c0ecccf43199214b483aac9552f12388ff8429f1892f405afde393"
+    },
+    "fpga/farm/target/nanhu-g/hardware/sources/generated/XSTop.v": {
+      "bytes": 83965796,
+      "sha256": "ab6403b389e32108c946c35fc4dbcc2dffe18b13544ff4d67b8ffb5d29410646"
+    },
+    "build_all.sh": {
+      "bytes": 2213,
+      "sha256": "f8b51611e0ce38506c20af715ca8cd0960351b93a84611550331027956d6d8ff"
+    }
+  },
+  "external_large_binaries_for_github_releases": {
+    "system.bit": {
+      "host_path_132": "/home/maxiangyu/projects/next/scope-baselines/P5-xcvu37p-20261227/farm/fpga/vivado_out/target_nanhu-g_proto_nm37_vu37p/system.bit",
+      "bytes": 84989287,
+      "sha256": "5feb3f1befddf6fa7bd6b5cd0c141f25e5337fdb2a579bba79e09273afdecb0c",
+      "part": "xcvu37p-fsvh2892-2L-e",
+      "idcode": "04b79093",
+      "wns_ns": 0.0,
+      "whs_ns": 0.006
+    },
+    "route_opt.dcp": {
+      "host_path_132": "/home/maxiangyu/projects/next/scope-baselines/P5-xcvu37p-20261227/farm/fpga/vivado_out/target_nanhu-g_proto_nm37_vu37p/dcp/route_opt.dcp",
+      "bytes": 596566407,
+      "sha256": "8651e0ec0c41748c26f1d3a13f7546ff46400252c2bdbb06a47727678151dbe4"
+    }
+  }
+}

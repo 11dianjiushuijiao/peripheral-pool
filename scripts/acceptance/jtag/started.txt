@@ -1,0 +1,1 @@
+1798306338 localhost:3121/xilinx_tcf/Digilent/210017614868A xcvu37p_0 /home/maxiangyu/projects/next/scope-baselines/P5-min-20261226/farm/fpga/vivado_out/target_nanhu-g_proto_nm37_vu37p/system.bit

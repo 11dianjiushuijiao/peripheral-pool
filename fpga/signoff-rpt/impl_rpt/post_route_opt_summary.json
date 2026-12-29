@@ -1,0 +1,22 @@
+{
+  "WNS": 0.0,
+  "TNS": 0.0,
+  "setup_failed": 0.0,
+  "setup_total": 1471004.0,
+  "WHS": 0.006,
+  "THS": 0.0,
+  "hold_failed": 0.0,
+  "hold_total": 1470054.0,
+  "WPWS": 0.0,
+  "TPWS": 0.0,
+  "pulse_failed": 0.0,
+  "pulse_total": 618406.0,
+  "routable": 1331994,
+  "routed": 1331994,
+  "routing_errors": 0,
+  "drc_severe": 0,
+  "drc_warning": 17,
+  "skew_met": 48,
+  "skew_failed": 0,
+  "pass": true
+}
