@@ -57,7 +57,7 @@
       "number_ios": 80
     }
   ],
-  "writes": [
+  "writes_seq": [
     {
       "name": "write_4k",
       "ioengine": "io_uring",
@@ -89,7 +89,9 @@
       "bs": "256k",
       "number_ios": 40,
       "end_fsync": 1
-    },
+    }
+  ],
+  "writes_rnd_a": [
     {
       "name": "randwrite_4k",
       "ioengine": "io_uring",
@@ -105,7 +107,9 @@
       "bs": "16k",
       "number_ios": 80,
       "end_fsync": 1
-    },
+    }
+  ],
+  "writes_rnd_b": [
     {
       "name": "randwrite_64k",
       "ioengine": "io_uring",

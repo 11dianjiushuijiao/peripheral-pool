@@ -21,7 +21,7 @@ UTIL = str(D3 / "pcie-util")
 OUT = ROOT / "build/tcp-fpga"
 SSH = ["ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=5",
        "-p", "2222", "maxiangyu@10.30.19.2"]
-PID = 2350381
+PID = int(sp.check_output(SSH + ['cat ~/scope-tcp/semantic-tcp.pid'], text=True, timeout=10).strip())
 BACKEND = {"version": 1, "devices": [{"type": "nvme", "transport": "remote-tcp",
            "remote-host": "10.30.19.2", "remote-service": "7472", "remote-device-id": "nvme0"}]}
 TAG = b"SCOPE-TCP-2A-20261229\n"
@@ -42,16 +42,16 @@ def need(ok, msg):
 
 
 def node():
-    data = sp.check_output(SSH + ["""set -e
+    data = sp.check_output(SSH + [f"""set -e
 cd ~/scope-tcp
-test "$(cat semantic-tcp.pid)" = 2350381
+test "$(cat semantic-tcp.pid)" = {PID}
 test ! -L ~/tcp_pool.img
 test "$(stat -c %s ~/tcp_pool.img)" = 107374182400
 ss -antp "sport = :7472"
 """], text=True, timeout=12)
     data = "\n".join(row for row in data.splitlines() if not row.startswith("TIME-WAIT"))
     need(len(data.splitlines()) == 2 and 'LISTEN' in data and '10.30.19.2:7472' in data
-         and '"semantic-tcp",pid=2350381,' in data, data)
+         and f'"semantic-tcp",pid={PID},' in data, data)
     return data
 
 
@@ -117,7 +117,7 @@ class Runner(p5.SafeRunner):
     def run_batch(self, u, p):
         cmd = lambda line: self._guest_cmd(u, p, line, timeout=40)
         try:
-            log = cmd("dmesg | tail -n 25")
+            log = cmd("dmesg >/tmp/dm && tail -n 25 /tmp/dm")
             need(not re.search(ERR, log, re.I), "guest kernel error")
             need(cmd("cat /sys/class/nvme/nvme0/state") == "live", "not live")
             if self.args.test != "verify":
@@ -197,7 +197,7 @@ def spec_for(test):
              job["ioengine"] in ("io_uring", "psync") and
              not ({"offset", "size"} & job.keys()), "invalid job")
     return dict(jobs=jobs, pause_s=2, per_job_timeout_s=60,
-                allow_write=test in ("writes", "qwrite"))
+                allow_write=test in ("writes", "writes_seq", "writes_rnd", "writes_rnd_a", "writes_rnd_b", "qwrite", "qwrite_flush", "qwrite_conc"))
 
 
 def run(test):

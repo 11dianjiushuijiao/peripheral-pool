@@ -70,7 +70,7 @@ def table(rows):
             for target in ("board", "B3", "B4", "TCP"):
                 data = [r for r in rows if r["group"] == target and r["case"] == name]
                 if not data:
-                    if target in ("B3", "B4") or (target == "board" and group in ("reads", "writes")):
+                    if target in ("B3", "B4") or (target == "board" and group in ("reads", "writes", "writes_seq", "writes_rnd_a", "writes_rnd_b")):
                         raise ValueError((target, name))
                     cells.append("—")
                     continue
