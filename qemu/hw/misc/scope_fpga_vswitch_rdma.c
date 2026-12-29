@@ -9,6 +9,7 @@
 
 #include "qemu/osdep.h"
 #include "p5trace.h"
+#include "scope_fpga_vswitch_tcp.h"
 #include "qemu/bswap.h"
 #include "qemu/cutils.h"
 #include "qemu/log.h"
@@ -39,6 +40,7 @@ typedef struct ScopeRemoteTxItem {
 } ScopeRemoteTxItem;
 
 struct ScopeRemoteState {
+    ScopeTcp *tcp;
     struct rdma_cm_id *id;
     struct ibv_mr *tx_mr;
     struct ibv_mr *rx_mr;
@@ -581,6 +583,34 @@ ScopeRemoteState *scope_remote_connect(const ScopeRemoteConfig *config,
     if (!r->session_id) {
         r->session_id = 1;
     }
+    if (config->use_tcp) {
+        if (config->pool_open || config->nvme_shadow_queue ||
+            config->device_type != SCOPE_REMOTE_DEVICE_NVME ||
+            config->namespace_id != 1 ||
+            config->memory_mode != SCOPE_REMOTE_MEMORY_HOST_STAGING ||
+            (config->host_staging_size &&
+             config->host_staging_size != SCOPE_REMOTE_TCP_WINDOW)) {
+            error_setg(errp, "remote-tcp requires semantic NVMe NS 1 with 4 MiB staging");
+            g_free(r);
+            return NULL;
+        }
+        r->memory_mode = SCOPE_REMOTE_MEMORY_HOST_STAGING;
+        r->payload_size = SCOPE_REMOTE_TCP_WINDOW;
+        r->host_staging = qemu_memalign(4096, r->payload_size);
+        memset(r->host_staging, 0, r->payload_size);
+        r->payload_base = (uintptr_t)r->host_staging;
+        r->generation = ((uint64_t)g_random_int() << 32) | g_random_int();
+        if (!r->generation) {
+            r->generation = 1;
+        }
+        r->tcp = scope_tcp_connect(config, info, r->session_id, r->generation,
+                                   r->host_staging, errp);
+        if (!r->tcp) {
+            scope_remote_disconnect(r);
+            return NULL;
+        }
+        return r;
+    }
     r->next_request_id = 1;
     r->protocol_minor = config->pool_open ? SCOPE_REMOTE_POOL_PROTO_MINOR :
                                           SCOPE_REMOTE_LEGACY_MINOR;
@@ -651,6 +681,9 @@ fail:
 
 bool scope_remote_close_gracefully(ScopeRemoteState *r, Error **errp)
 {
+    if (r && r->tcp) {
+        return scope_tcp_close(r->tcp, errp);
+    }
     uint64_t request_id;
     uint64_t deadline;
 
@@ -682,6 +715,9 @@ bool scope_remote_close_gracefully(ScopeRemoteState *r, Error **errp)
 
 void scope_remote_disconnect(ScopeRemoteState *r)
 {
+    if (r && r->tcp) {
+        scope_tcp_free(r->tcp);
+    }
     if (!r) {
         return;
     }
@@ -822,6 +858,10 @@ bool scope_remote_submit_bar(ScopeRemoteState *r, bool write,
                              const struct scope_remote_bar *bar,
                              uint64_t request_id, Error **errp)
 {
+    if (r && r->tcp) {
+        error_setg(errp, "remote-tcp only supports semantic NVMe");
+        return false;
+    }
     struct scope_remote_bar wire = {
         .offset = cpu_to_le32(bar->offset),
         .size = cpu_to_le32(bar->size),
@@ -838,6 +878,9 @@ bool scope_remote_submit_nvme(ScopeRemoteState *r,
                               const struct scope_remote_nvme_submit *submit,
                               uint64_t request_id, Error **errp)
 {
+    if (r && r->tcp) {
+        return scope_tcp_submit(r->tcp, submit, request_id, errp);
+    }
     struct scope_remote_nvme_submit wire = *submit;
     unsigned int i;
 
@@ -859,6 +902,10 @@ bool scope_remote_submit_ixgbe_tx(ScopeRemoteState *r,
                                   const uint8_t *data, uint32_t length,
                                   uint64_t request_id, Error **errp)
 {
+    if (r && r->tcp) {
+        error_setg(errp, "remote-tcp only supports semantic NVMe");
+        return false;
+    }
     struct scope_remote_ether_frame wire = { 0 };
 
     if (!length || length > SCOPE_REMOTE_ETHER_MAX_FRAME) {
@@ -874,6 +921,9 @@ bool scope_remote_submit_ixgbe_tx(ScopeRemoteState *r,
 bool scope_remote_poll(ScopeRemoteState *r, ScopeRemoteEvent *event,
                        Error **errp)
 {
+    if (r && r->tcp) {
+        return scope_tcp_poll(r->tcp, event, errp);
+    }
     struct ibv_wc wc;
     uint32_t payload_len;
     uint16_t opcode;

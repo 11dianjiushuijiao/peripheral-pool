@@ -513,6 +513,7 @@ typedef enum ScopeBackendType {
 typedef enum ScopeBackendTransport {
     SCOPE_TRANSPORT_LOCAL_P2P = 0,
     SCOPE_TRANSPORT_REMOTE_RDMA,
+    SCOPE_TRANSPORT_REMOTE_TCP,
     SCOPE_TRANSPORT_LOCAL_POOL,
     SCOPE_TRANSPORT_POOL_RDMA,
 } ScopeBackendTransport;
@@ -1162,6 +1163,8 @@ static bool scope_parse_backend_object(ScopeJsonCursor *j, ScopeBackend *be,
                     be->transport = SCOPE_TRANSPORT_LOCAL_P2P;
                 } else if (!strcmp(value, "remote-rdma")) {
                     be->transport = SCOPE_TRANSPORT_REMOTE_RDMA;
+                } else if (!strcmp(value, "remote-tcp")) {
+                    be->transport = SCOPE_TRANSPORT_REMOTE_TCP;
                 } else if (!strcmp(value, "local-pool")) {
                     be->transport = SCOPE_TRANSPORT_LOCAL_POOL;
                 } else if (!strcmp(value, "pool-rdma")) {
@@ -1565,7 +1568,28 @@ static bool scope_parse_backend_object(ScopeJsonCursor *j, ScopeBackend *be,
         error_setg(errp, "pool transport options require local-pool or pool-rdma");
         return false;
     }
-    if (be->transport == SCOPE_TRANSPORT_REMOTE_RDMA) {
+    if (be->transport == SCOPE_TRANSPORT_REMOTE_RDMA ||
+        be->transport == SCOPE_TRANSPORT_REMOTE_TCP) {
+        bool tcp = be->transport == SCOPE_TRANSPORT_REMOTE_TCP;
+        if (tcp) {
+            unsigned port;
+            if (be->type != SCOPE_BACKEND_NVME || have_rdma_device ||
+                have_peer_device || have_pool_session ||
+                (have_remote_device_mode && strcmp(remote_device_mode, "semantic")) ||
+                (have_rdma_memory_mode &&
+                 be->remote_memory_mode != SCOPE_REMOTE_MEMORY_HOST_STAGING) ||
+                be->remote_staging_size != SCOPE_REMOTE_TCP_WINDOW ||
+                be->remote_namespace_id != 1 ||
+                (have_remote_service &&
+                 (strspn(be->remote_service, "0123456789") != strlen(be->remote_service) ||
+                  qemu_strtoui(be->remote_service, NULL, 10, &port) ||
+                  !port || port > 65535))) {
+                error_setg(errp, "remote-tcp requires semantic NVMe NS 1, "
+                           "4 MiB host-staging and numeric port, without RDMA fields");
+                return false;
+            }
+            be->remote_memory_mode = SCOPE_REMOTE_MEMORY_HOST_STAGING;
+        }
         if (be->type != SCOPE_BACKEND_NVME &&
             be->type != SCOPE_BACKEND_IXGBE) {
             error_setg(errp,
@@ -1577,17 +1601,17 @@ static bool scope_parse_backend_object(ScopeJsonCursor *j, ScopeBackend *be,
             have_gids_slba || have_gids_blocks || have_gids_control_base ||
             have_gids_control_size || have_gids_depth || have_gids_payload) {
             error_setg(errp,
-                       "backend config: remote-rdma forbids local BDF/socket/GDS fields");
+                       "backend config: remote transport forbids local BDF/socket/GDS fields");
             return false;
         }
-        if (!have_remote_host || !have_remote_device || !have_rdma_device) {
+        if (!have_remote_host || !have_remote_device || (!tcp && !have_rdma_device)) {
             error_setg(errp,
-                       "backend config: remote-rdma requires remote-host, "
-                       "remote-device-id and rdma-device");
+                       "backend config: missing remote-host, remote-device-id "
+                       "or required RDMA device");
             return false;
         }
         if (!have_remote_service) {
-            be->remote_service = g_strdup(SCOPE_REMOTE_DEFAULT_SERVICE);
+            be->remote_service = g_strdup(tcp ? "7472" : SCOPE_REMOTE_DEFAULT_SERVICE);
         }
         if (be->remote_memory_mode == SCOPE_REMOTE_MEMORY_PEER_DMABUF &&
             !have_peer_device) {
@@ -1674,7 +1698,7 @@ static bool scope_parse_backend_object(ScopeJsonCursor *j, ScopeBackend *be,
         have_rdma_staging_size || have_remote_device_mode || have_namespace ||
         have_pool_session) {
         error_setg(errp,
-                   "backend config: remote fields require transport=remote-rdma");
+                   "backend config: remote fields require remote-rdma or remote-tcp");
         return false;
     }
     if (be->type == SCOPE_BACKEND_VORTEX && (!have_socket || have_bdf)) {
@@ -4929,11 +4953,17 @@ static bool scope_patch_io_cmd(ScopeProxyState *s, const ScopeSqState *sq,
 static bool scope_backend_has_transport(const ScopeBackend *be)
 {
     return be && (be->transport == SCOPE_TRANSPORT_REMOTE_RDMA ||
+                  be->transport == SCOPE_TRANSPORT_REMOTE_TCP ||
                   be->transport == SCOPE_TRANSPORT_LOCAL_POOL ||
                   be->transport == SCOPE_TRANSPORT_POOL_RDMA);
 }
 
-/* Local and RDMA share the existing Semantic queue/PRP/CQ pipeline. */
+static bool scope_needs_shutdown_flush(const ScopeBackend *be)
+{
+    return be->pool_open || be->transport == SCOPE_TRANSPORT_REMOTE_TCP;
+}
+
+/* Local, TCP and RDMA share the existing Semantic queue/PRP/CQ pipeline. */
 static bool scope_nvme_transport_connected(const ScopeBackend *be)
 {
     return be->remote || be->local_pool;
@@ -6185,7 +6215,7 @@ static ScopeSqeReadStatus scope_remote_drain_target(ScopeProxyState *s,
     ScopeSqeReadStatus status;
 
     if (!sq->valid || !sq->depth || new_tail >= sq->depth ||
-        (s->active->pool_open && NVME_CC_SHN(s->active->guest_cc))) {
+        (scope_needs_shutdown_flush(s->active) && NVME_CC_SHN(s->active->guest_cc))) {
         return SCOPE_SQE_READ_ERR;
     }
     sq->remote_target_tail = new_tail;
@@ -6356,7 +6386,7 @@ static bool scope_remote_resume_targets(ScopeProxyState *s)
     uint32_t qid;
 
     if (!scope_backend_has_transport(be) || be->remote_failed_state ||
-        (be->pool_open && NVME_CC_SHN(be->guest_cc))) {
+        (scope_needs_shutdown_flush(be) && NVME_CC_SHN(be->guest_cc))) {
         return false;
     }
     for (qid = 0; qid < SCOPE_MAX_NVME_QUEUES; qid++) {
@@ -6756,7 +6786,7 @@ static bool scope_remote_backend_poll(ScopeProxyState *s)
         if (!scope_nvme_transport_poll(be, &event, &local_err)) {
             if (local_err) {
                 qemu_log_mask(LOG_GUEST_ERROR,
-                              "SCOPE: remote-rdma poll failed: %s\n",
+                              "SCOPE: remote poll failed: %s\n",
                               error_get_pretty(local_err));
                 error_free(local_err);
                 be->remote_failed_state = true;
@@ -6767,7 +6797,7 @@ static bool scope_remote_backend_poll(ScopeProxyState *s)
         progressed = true;
         if (event.type == SCOPE_REMOTE_EVENT_FAILED || local_err) {
             qemu_log_mask(LOG_GUEST_ERROR,
-                          "SCOPE: remote-rdma backend %u failed: %s\n",
+                          "SCOPE: remote backend %u failed: %s\n",
                           be->id, local_err ? error_get_pretty(local_err) :
                           "peer failure");
             error_free(local_err);
@@ -7272,7 +7302,7 @@ static uint32_t scope_pool_semantic_csts(const ScopeBackend *be)
     }
     if (NVME_CC_EN(be->guest_cc)) {
         csts |= 1U;
-        if (be->pool_open && NVME_CC_SHN(be->guest_cc)) {
+        if (scope_needs_shutdown_flush(be) && NVME_CC_SHN(be->guest_cc)) {
             csts |= be->pool_shutdown_complete && !be->remote_inflight ?
                 NVME_CSTS_SHST_COMPLETE : NVME_CSTS_SHST_PROGRESS;
         }
@@ -7290,7 +7320,7 @@ static bool scope_pool_prepare_cc_write(ScopeProxyState *s,
     bool busy;
     unsigned int qid;
 
-    if (!be->pool_open) {
+    if (!scope_needs_shutdown_flush(be)) {
         return true;
     }
     if (be->remote_failed_state) {
@@ -8104,6 +8134,7 @@ static bool scope_nvme_backend_realize(ScopeProxyState *s, Error **errp)
 
     if (scope_backend_has_transport(be)) {
         ScopeRemoteConfig config = {
+            .use_tcp = be->transport == SCOPE_TRANSPORT_REMOTE_TCP,
             .host = be->remote_host,
             .service = be->remote_service,
             .device_id = be->remote_device_id,
@@ -8139,14 +8170,14 @@ static bool scope_nvme_backend_realize(ScopeProxyState *s, Error **errp)
             info.bar0_size > SCOPE_RP_BAR_APERTURE_SIZE ||
             (info.bar0_size & (info.bar0_size - 1U))) {
             error_setg(errp,
-                       "remote-rdma device is not a supported NVMe endpoint");
+                       "remote device is not a supported NVMe endpoint");
             return false;
         }
         if (scope_nvme_transport_staging(be) &&
             info.max_transfer_bytes >
                 scope_nvme_transport_payload_size(be)) {
             error_setg(errp,
-                       "remote-rdma agent transfer limit exceeds Host A "
+                       "remote agent transfer limit exceeds Host A "
                        "staging MR size");
             return false;
         }
@@ -8186,12 +8217,14 @@ static bool scope_nvme_backend_realize(ScopeProxyState *s, Error **errp)
             return true;
         }
         SCOPE_PRINTF("[SCOPE REMOTE][READY] backend=%u virtual=%02x:00.0 "
-                     "host=%s service=%s device=%s rdma=%s session=%" PRIu64
+                     "host=%s service=%s device=%s %s=%s session=%" PRIu64
                      " generation=%" PRIu64 " memory=%s lba_shift=%u max_io=%u "
                      "max_inflight=%u\n",
                      be->id, 3U + be->id, be->remote_host,
                      be->remote_service, be->remote_device_id,
-                     be->rdma_device, scope_remote_session_id(be->remote),
+                     config.use_tcp ? "transport" : "rdma",
+                     config.use_tcp ? "remote-tcp" : be->rdma_device,
+                     scope_remote_session_id(be->remote),
                      scope_remote_generation(be->remote),
                      scope_nvme_transport_staging(be) ?
                      "host-staging(extra-qemu-copy)" : "peer-dmabuf-direct",
@@ -8227,15 +8260,22 @@ static void scope_nvme_backend_cleanup(ScopeProxyState *s, ScopeBackend *be)
         be->local_pool = NULL;
         return;
     }
-    if (be->pool_open && be->remote && !be->remote_inflight &&
+    if (scope_needs_shutdown_flush(be) && be->remote && !be->remote_inflight &&
         !be->remote_failed_state) {
         Error *close_error = NULL;
 
         if (!scope_remote_close_gracefully(be->remote, &close_error)) {
-            qemu_log_mask(LOG_GUEST_ERROR,
-                          "SCOPE: pool close was not confirmed; allocation "
-                          "requires reconciliation: %s\n",
-                          error_get_pretty(close_error));
+            if (be->transport == SCOPE_TRANSPORT_REMOTE_TCP) {
+                s->stage_hold = true;
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "SCOPE: remote-tcp CLOSE not confirmed: %s\n",
+                              error_get_pretty(close_error));
+            } else {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "SCOPE: pool close was not confirmed; allocation "
+                              "requires reconciliation: %s\n",
+                              error_get_pretty(close_error));
+            }
             error_free(close_error);
         }
     }
@@ -8468,8 +8508,9 @@ static void scope_proxy_realize(PCIDevice *pci_dev, Error **errp)
         ScopeBackend *be = &s->backends[i];
         if (be->type != SCOPE_BACKEND_NVME ||
             (be->transport != SCOPE_TRANSPORT_LOCAL_P2P &&
-             be->transport != SCOPE_TRANSPORT_REMOTE_RDMA)) {
-            error_setg(errp, "P5 supports NVMe local-p2p and remote-rdma");
+             be->transport != SCOPE_TRANSPORT_REMOTE_RDMA &&
+             be->transport != SCOPE_TRANSPORT_REMOTE_TCP)) {
+            error_setg(errp, "P5 supports NVMe local-p2p, remote-rdma and remote-tcp");
             goto fail;
         }
     }
@@ -8660,6 +8701,7 @@ static void scope_proxy_realize(PCIDevice *pci_dev, Error **errp)
     for (i = 0; i < s->backend_count; i++) {
         const ScopeBackend *be = &s->backends[i];
         const char *transport =
+            be->transport == SCOPE_TRANSPORT_REMOTE_TCP ? "remote-tcp" :
             be->transport == SCOPE_TRANSPORT_REMOTE_RDMA ?
             "remote-rdma" : be->transport == SCOPE_TRANSPORT_POOL_RDMA ?
             "pool-rdma" : be->transport == SCOPE_TRANSPORT_LOCAL_POOL ?

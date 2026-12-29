@@ -28,6 +28,7 @@ typedef struct ScopeRemoteConfig {
     uint64_t guest_ddr_size;
     uint64_t coherent_alias_base;
     uint32_t device_type;
+    bool use_tcp;
     bool ixgbe_shadow_ring;
     bool nvme_shadow_queue;
     /* Non-NULL requires POOL_BIND; DEVICE_OPEN has the extended payload. */
