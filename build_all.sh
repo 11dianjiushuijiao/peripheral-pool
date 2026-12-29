@@ -15,10 +15,10 @@ build_driver() {
 }
 
 build_agent() {
-    echo "=== [2/3] Building Host B remote RDMA agent ==="
+    echo "=== [2/3] Building Host B remote RDMA and TCP agents ==="
     make -C "$ROOT/host-b-agent"
     cp -f "$ROOT/host-b-agent/bin/"* "$ROOT/build/"
-    echo "OK: $ROOT/build/{semantic,semantic-trace,shadow,shadow-trace}"
+    echo "OK: $ROOT/build/{semantic,semantic-trace,semantic-tcp,semantic-tcp-trace,shadow,shadow-trace}"
 }
 
 build_qemu() {
@@ -59,6 +59,10 @@ build_qemu() {
 
 case "$TARGET" in
     driver)     build_driver ;;
+    semantic-tcp|semantic-tcp-trace)
+        make -C "$ROOT/host-b-agent" "$TARGET"
+        cp -f "$ROOT/host-b-agent/bin/$TARGET" "$ROOT/build/"
+        ;;
     agent)      build_agent ;;
     qemu)       build_qemu release ;;
     qemu-trace) build_qemu trace ;;
@@ -68,7 +72,7 @@ case "$TARGET" in
         build_qemu release
         ;;
     *)
-        echo "Usage: $0 [all|driver|agent|qemu|qemu-trace]"
+        echo "Usage: $0 [all|driver|agent|semantic-tcp|semantic-tcp-trace|qemu|qemu-trace]"
         exit 2
         ;;
 esac
