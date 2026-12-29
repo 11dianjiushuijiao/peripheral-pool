@@ -203,7 +203,7 @@ static uint16_t execute(struct slot *w, uint32_t *result)
         s->admin.staging = w->buf;
         uint16_t sc = scope_pool_nvme_admin(&s->admin, r, result, &transferred);
         if (!sc && cmd[0] == 6 && cmd[40] == 1) {
-            w->buf[77] = 7; /* MDTS = 128 pages */
+            w->buf[77] = 5; /* MDTS = 32 pages (128 KiB), <= SCOPE_REMOTE_MAX_SEGMENTS=64 */
             pool_put_u32(w->buf, 80, VS);
             w->buf[525] = !b->ro;
         }

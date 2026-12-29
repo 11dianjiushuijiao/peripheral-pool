@@ -149,7 +149,7 @@ static void admin(void)
     segments(&r, 0, 4096, false);
     r.command[40] = 1;
     sync_cmd(r, 0);
-    assert(ldl_le_p(staging + 80) == info.nvme_vs && staging[77] == 7 &&
+    assert(ldl_le_p(staging + 80) == info.nvme_vs && staging[77] == 5 &&
            ldl_le_p(staging + 516) == 1 && !memcmp(staging + 4, "nvme0", 5));
     r.command[40] = 0;
     r.command[4] = 1;

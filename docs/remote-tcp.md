@@ -45,6 +45,6 @@ TCP 固定使用 semantic、NSID 1 和 4 MiB host-staging。连接与已排空�
 ## 数据与故障语义
 
 - 协议头 48 字节，payload_len 只计控制结构。带 TCP_INLINE_DATA 的 SUBMIT 后接 data_len 字节，带此标志的 COMPLETE 后接 transferred 字节。发送端一次 sendmsg 提交向量，短写时从中断处续传。每笔读写只有一次请求和一次响应。
-- 单笔上限 512 KiB。普通写完成表示 pwrite 成功。FUA 写额外执行 fdatasync，Flush 先等待前序工作完成再执行 fdatasync。控制器正常关机走内部 Flush。
+- 传输槽位上限 512 KiB；合成 NVMe Identify Controller 上报 `MDTS=5`（128 KiB，最坏 33 个非连续 4 KiB 页），确保 Guest Linux 合并 I/O 永不超出协议 `SCOPE_REMOTE_MAX_SEGMENTS=64` 上限，且与本机/RDMA 物理 Intel NVMe SSD 的 `max_hw_sectors_kb=128` 保持同口径。普通写完成表示 pwrite 成功。FUA 写额外执行 fdatasync，Flush 先等待前序工作完成再执行 fdatasync。控制器正常关机走内部 Flush。
 - 未收完整的写请求会丢弃。断链前已收完整且未收到完成响应的写有可能已经执行，重连前需核实结果。客户端上报 FAILED，无自动重放。
 - 回环覆盖传输、合成 Admin 和文件 I/O。实际 Guest 枚举、BAR2 复制、关机时序、跨机性能和目标存储对齐限制还需单独验证。
