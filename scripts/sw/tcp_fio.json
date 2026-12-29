@@ -1,0 +1,180 @@
+{
+  "reads": [
+    {
+      "name": "read_4k",
+      "ioengine": "io_uring",
+      "rw": "read",
+      "bs": "4k",
+      "number_ios": 200
+    },
+    {
+      "name": "read_16k",
+      "ioengine": "io_uring",
+      "rw": "read",
+      "bs": "16k",
+      "number_ios": 150
+    },
+    {
+      "name": "read_64k",
+      "ioengine": "io_uring",
+      "rw": "read",
+      "bs": "64k",
+      "number_ios": 100
+    },
+    {
+      "name": "read_256k",
+      "ioengine": "io_uring",
+      "rw": "read",
+      "bs": "256k",
+      "number_ios": 80
+    },
+    {
+      "name": "randread_4k",
+      "ioengine": "io_uring",
+      "rw": "randread",
+      "bs": "4k",
+      "number_ios": 200
+    },
+    {
+      "name": "randread_16k",
+      "ioengine": "io_uring",
+      "rw": "randread",
+      "bs": "16k",
+      "number_ios": 150
+    },
+    {
+      "name": "randread_64k",
+      "ioengine": "io_uring",
+      "rw": "randread",
+      "bs": "64k",
+      "number_ios": 100
+    },
+    {
+      "name": "randread_256k",
+      "ioengine": "io_uring",
+      "rw": "randread",
+      "bs": "256k",
+      "number_ios": 80
+    }
+  ],
+  "writes": [
+    {
+      "name": "write_4k",
+      "ioengine": "io_uring",
+      "rw": "write",
+      "bs": "4k",
+      "number_ios": 200,
+      "end_fsync": 1
+    },
+    {
+      "name": "write_16k",
+      "ioengine": "io_uring",
+      "rw": "write",
+      "bs": "16k",
+      "number_ios": 60,
+      "end_fsync": 1
+    },
+    {
+      "name": "write_64k",
+      "ioengine": "io_uring",
+      "rw": "write",
+      "bs": "64k",
+      "number_ios": 50,
+      "end_fsync": 1
+    },
+    {
+      "name": "write_256k",
+      "ioengine": "io_uring",
+      "rw": "write",
+      "bs": "256k",
+      "number_ios": 40,
+      "end_fsync": 1
+    },
+    {
+      "name": "randwrite_4k",
+      "ioengine": "io_uring",
+      "rw": "randwrite",
+      "bs": "4k",
+      "number_ios": 120,
+      "end_fsync": 1
+    },
+    {
+      "name": "randwrite_16k",
+      "ioengine": "io_uring",
+      "rw": "randwrite",
+      "bs": "16k",
+      "number_ios": 80,
+      "end_fsync": 1
+    },
+    {
+      "name": "randwrite_64k",
+      "ioengine": "io_uring",
+      "rw": "randwrite",
+      "bs": "64k",
+      "number_ios": 60,
+      "end_fsync": 1
+    },
+    {
+      "name": "randwrite_256k",
+      "ioengine": "io_uring",
+      "rw": "randwrite",
+      "bs": "256k",
+      "number_ios": 40,
+      "end_fsync": 1
+    }
+  ],
+  "qread": [
+    {
+      "name": "4k_q8b8",
+      "ioengine": "io_uring",
+      "rw": "randread",
+      "bs": "4k",
+      "iodepth": 8,
+      "batch_submit": 8,
+      "batch_complete": 8,
+      "number_ios": 240
+    },
+    {
+      "name": "256k_q4b4",
+      "ioengine": "io_uring",
+      "rw": "read",
+      "bs": "256k",
+      "iodepth": 4,
+      "batch_submit": 4,
+      "batch_complete": 4,
+      "number_ios": 40
+    }
+  ],
+  "qwrite": [
+    {
+      "name": "flush_4k_psync",
+      "ioengine": "psync",
+      "rw": "write",
+      "bs": "4k",
+      "number_ios": 50,
+      "fsync": 1
+    },
+    {
+      "name": "4k_w_q8b8",
+      "ioengine": "io_uring",
+      "rw": "randwrite",
+      "bs": "4k",
+      "number_ios": 160,
+      "iodepth": 8,
+      "batch_submit": 8,
+      "batch_complete": 8,
+      "end_fsync": 1
+    },
+    {
+      "name": "256k_w_q4b4",
+      "ioengine": "io_uring",
+      "rw": "write",
+      "bs": "256k",
+      "number_ios": 40,
+      "iodepth": 4,
+      "batch_submit": 4,
+      "batch_complete": 4,
+      "end_fsync": 1
+    }
+  ]
+}

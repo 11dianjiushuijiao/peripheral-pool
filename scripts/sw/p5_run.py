@@ -435,6 +435,10 @@ class SafeRunner:
                 self.result['ladder_stopped']=label
                 break
 
+    def run_batch(self, u, p):
+        import batch_helper
+        batch_helper.run_batch(self, u, p, proc_cpu_seconds, StageError)
+
     def run(self) -> int:
         needs_proxy = self.args.stage in ("nvme-check", "fio-ro", "ladder", "batch")
         p: sp.Popen | None = None
@@ -584,8 +588,7 @@ class SafeRunner:
             if self.args.stage == "ladder":
                 self.ladder(u,p)
             if self.args.stage == "batch":
-                import batch_helper
-                batch_helper.run_batch(self, u, p, proc_cpu_seconds, StageError)
+                self.run_batch(u, p)
             if self.args.stage == "fio-ro":
                 for assignment in ["opt=", *fio_assignments()]:
                     self._guest_cmd(u, p, assignment, timeout=20.0)
@@ -660,7 +663,7 @@ class SafeRunner:
             if u is not None and u.isalive():
                 self.note("uart_close", "closing UART client without DUT reset")
                 try:
-                    u.close(force=True)
+                    u.close(force=False)
                 except Exception:
                     pass
 
@@ -835,7 +838,7 @@ while True:
             return argparse.Namespace(
                 stage=stage,
                 trace=False,
-                qemu=str(P5_DIR / "build/qemu-p5"),
+                qemu=str(fake_proxy),
                 backends=str(D3_DIR / "backend.json"),
                 fpga_bdf="0000:3b:00.0",
                 xdma_dev="xdma0",

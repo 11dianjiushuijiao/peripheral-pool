@@ -6630,6 +6630,10 @@ static bool scope_pool_finish_shutdown(ScopeProxyState *s,
     scope_remote_release_request(be, req);
     be->pool_shutdown_pending = false;
     be->pool_shutdown_complete = success;
+    if (be->transport == SCOPE_TRANSPORT_REMOTE_TCP) {
+        SCOPE_PRINTF("[SCOPE TCP] shutdown Flush completed=%u CC.SHN=%u\n",
+                     (unsigned)success, (unsigned)NVME_CC_SHN(be->guest_cc));
+    }
     if (!success) {
         scope_pool_fail_backend(s);
     }
@@ -7401,6 +7405,10 @@ static bool scope_handle_nvme_bar_write(ScopeProxyState *s, uint32_t offset, uin
         }
 
         s->active->guest_cc = new_cc;
+        if (s->active->transport == SCOPE_TRANSPORT_REMOTE_TCP) {
+            SCOPE_PRINTF("[SCOPE TCP] VS=%#x CC=%#x CC.SHN=%u\n",
+                         s->active->nvme_vs, new_cc, (unsigned)NVME_CC_SHN(new_cc));
+        }
         scope_update_ctrl_page_size(s);
         if (!scope_backend_has_transport(s->active) &&
             !scope_sync_admin_regs_to_real(s)) {
