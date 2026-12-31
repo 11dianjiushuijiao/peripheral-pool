@@ -1,8 +1,10 @@
 # Peripheral Pool — 面向 FPGA 硅前原型的高可靠高性能外设资源池
 
-本项目面向 **香山南湖-G (50 MHz, VU37P)** FPGA 硅前原型平台，实现了一套**高可靠、高性能的外设访问与资源池化底座**（支持原生 Linux NVMe 驱动免修改访问本机 PCIe NVMe 与跨机 RDMA 远端 NVMe）。
+本项目面向 **香山南湖-G (50 MHz, VU37P)** FPGA 硅前原型平台，实现了一套**高可靠、高性能的外设访问与资源池化底座**（支持原生 Linux NVMe 驱动免修改访问本机 PCIe NVMe、跨机 RDMA 远端 NVMe 与 TCP 文件后端）。
 
 相比原版原型基线，本仓库完成了 **FPGA 硬件门控与时序收敛、XDMA 驱动级防死机隔离、本机通道微秒级优化，以及跨机 RDMA 三轮数据面重构**——在相同单队列条件（`Q=B=1`）下，将远端 NVMe 吞吐提升 **2.45×–3.12×**、平均延迟降低 **61%–70%**，达到原生板载直连性能的 **85%–116%**，并实现连续 9 小时+ 零宿主机死机、零 PCIe AER 错误与全量读写 Flush 比特级数据一致。
+
+通过 **`remote-tcp`**，远端 `node2` 使用普通 1 GbE 即可接入文件后端，无需 RDMA 硬件或 `sudo`。除逐笔 Flush 外，20 项普通读写与并发测试的吞吐达到 B4 RDMA 的 **93.6%–107.9%**（详见[实机验收报告 133](docs/reports/133_remote-tcp_fpga_node2_20261229.md)）。
 
 ---
 
@@ -81,7 +83,7 @@ sudo apt update && sudo apt install -y \
     libglib2.0-dev libpixman-1-dev libfdt-dev \
     librdmacm-dev libibverbs-dev libjson-c-dev
 
-# Host B（远端提供 NVMe 盘的服务器）最小依赖
+# Host B（RDMA 模式）最小依赖
 sudo apt install -y build-essential pkg-config librdmacm-dev libibverbs-dev
 ```
 
@@ -111,9 +113,12 @@ echo "5feb3f1befddf6fa7bd6b5cd0c141f25e5337fdb2a579bba79e09273afdecb0c  bitstrea
 # 如需微秒级性能打点版本：
 ./build_all.sh qemu-trace   # -> build/qemu-p5-trace
 
-# Host B（在远端服务器上单独编译 Agent，无 json-c 时自动回退到 stub）：
+# Host B（单独编译 RDMA Agent，无 json-c 时自动回退到 stub）：
 make -C host-b-agent
 # 产物位于 host-b-agent/bin/{semantic,semantic-trace,shadow,shadow-trace}
+
+# Host B（TCP 模式，仅需 Linux C11 工具链和 pthread）
+./build_all.sh semantic-tcp  # -> build/semantic-tcp
 ```
 
 ### 4. 上板运行基本流程
@@ -121,7 +126,8 @@ make -C host-b-agent
 2. **安全加载 XDMA 驱动**：使用 `scripts/sw/load_safe.sh` 仅将 `build/xdma.ko` 绑定到目标 FPGA 设备，切勿强行热卸载或跳过 `core_idle=1` 检查。
 3. **启动通道**：
    - **本机模式**：使用 `scripts/sw/handoff_p5.sh` 安全交接本机测试 NVMe 到 `vfio-pci`，由 `build/qemu-p5` 启动本机代理；
-   - **远端 RDMA 模式**：在 Host B 启动 `./host-b-agent/bin/semantic` 监听 RDMA 端口并指向目标 NVMe 设备（无需解绑 Host B 驱动），在 Host A 使用 `"transport": "remote-rdma"` + `"rdma-memory-mode": "host-staging"` 配置启动 `build/qemu-p5`。
+   - **远端 RDMA 模式**：在 Host B 启动 `./host-b-agent/bin/semantic` 监听 RDMA 端口并指向目标 NVMe 设备（无需解绑 Host B 驱动），在 Host A 使用 `"transport": "remote-rdma"` + `"rdma-memory-mode": "host-staging"` 配置启动 `build/qemu-p5`；
+   - **远端 TCP 模式**：按 [remote-tcp 部署说明](docs/remote-tcp.md) 在 Host B 启动 `build/semantic-tcp`，在 Host A 配置 `"transport": "remote-tcp"`。
 4. **安全退场与异常恢复**：正常关机后待 FPGA 回到 `mode=0` 且 `core_idle=1` 再退出代理；若进程异常中断触发驱动 `SR_HOLD`，按 `scripts/sw/recover_hold.py` / `scripts/sw/recover_remote_hold.py` 执行受控恢复。
 
 ---
@@ -129,10 +135,10 @@ make -C host-b-agent
 ## 四、目录结构
 ```text
 peripheral-pool/
-├── build_all.sh          # 一键编译脚本（driver / agent / qemu / qemu-trace / all）
+├── build_all.sh          # 一键编译脚本（driver / agent / semantic-tcp / qemu / qemu-trace / all）
 ├── xdma-driver/          # 安全隔离版 XDMA 内核驱动源码（含 scope_session.inc）
 ├── qemu/                 # 完整 QEMU 源码树（已合入本机与远端三轮代理优化）
-├── host-b-agent/         # 远端 RDMA 存储服务端（8 路并行 + iWARP 修复 + 自适应 Makefile）
+├── host-b-agent/         # 远端 RDMA / TCP 存储服务端（8 路并行 + iWARP 修复 + 自适应 Makefile）
 ├── fpga/                 # 完整 FPGA RTL（含 vSwitch 门控）、香山 XSTop.v、Vivado 脚本与签核报告
 ├── scripts/              # 实机安全加载、交接、恢复、压测与画图脚本
 ├── tests/                # 离线单元测试与 SystemVerilog 门控测试台

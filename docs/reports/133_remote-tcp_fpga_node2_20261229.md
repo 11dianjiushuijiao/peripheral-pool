@@ -65,13 +65,21 @@
 ### 关键结论与开销分析
 
 1. **普通读写与并发场景下，千兆 TCP 基本追平 RDMA**：除 `flush_4k_psync` 外的全部 20 项测试中，普通 1 GbE `remote-tcp` 吞吐达到 15 机硬件 iWARP RDMA（B4）的 **93.6%–107.9%**，其中 16 项 `Q=B=1` 读写达到板载直连 NVMe 的 **80.2%–116.9%**，并发大块读 `256k_q4b4` 达 **24.213 MiB/s**（`4k_q8b8` 达 **517.24 IOPS**）。原因在于 50 MHz 香山侧驱动与 BAR2 搬运主导端到端延迟（约 4–13 ms），而步骤 1 跨机软件裸测已证明 `132 ↔ node2` TCP 通道具备 `111.11 MiB/s`、4K `0.63–0.81 ms` 能力，在当前原型机速率下尚未成为瓶颈。
-2. **逐笔持久化（`flush_4k_psync`）拉开显著差异并明确归因**：TCP 吞吐为 `0.350 MiB/s`（89.6 IOPS），仅为 RDMA B4（`0.585 MiB/s`）的 **59.8%**。拆分 `fio` 原始 JSON 可见，写请求本身平均延迟三者接近（B3 `4.904 ms`、B4 `5.501 ms`、TCP `5.495 ms`），但 49 次独立 `fsync` 的平均耗时相差一个数量级（B3 `0.425 ms`、B4 `0.380 ms`、TCP **`4.274 ms`**，P50 `3.916 ms`）。差异主要源自 `node2` 后端为 `ext4` 镜像文件 + SATA SSD（Intel S4610），每次 NVMe Flush 触发 `fdatasync(fd)` 落盘与文件系统元数据同步，而 B3/B4 直访企业级 NVMe 裸块设备。该定量差异直接支撑后续多节点异构调配与响应时序控制研究。
+2. **逐笔持久化（`flush_4k_psync`）的吞吐差距主要来自 `VWC=0` 与 `VWC=1` 的持久化语义差异**。TCP 吞吐为 `0.350 MiB/s`（89.6 IOPS），为 RDMA B4（`0.585 MiB/s`）的 **59.8%**。写请求本身的平均延迟接近（B3 `4.904 ms`、B4 `5.501 ms`、TCP `5.495 ms`），差距集中在 fio 单独统计的 49 次 `sync`。
+
+   - **B3/B4（`VWC=0`）**。`132`（`0000:5e:00.0`）与 `master15`（`nvme0n1`）均使用带掉电保护电容的企业级 `INTEL SSDPE2KX010T8`。两机 Linux sysfs 的 `/sys/block/nvme*/queue/write_cache` 均为 `write through`（NVMe Identify Controller `VWC=0`），`max_hw_sectors_kb=128`。B4 原始日志（相对仓库父目录的 `next/scope-baselines/P5-min-20261226/runs/remote-batch-20261227-230907/proxy.log`）中，整批共 212 条 `qid=1` 提交，含 50 笔 `flush_4k_psync` 写和 160 笔 `4k_w_q8b8` 写，**`bytes=0`（NVMe Flush）为 0 条**。Guest Linux 块层因 `VWC=0` 省去了设备侧 Flush，fio 的 `sync` 平均耗时（B3 `0.425 ms`、B4 `0.380 ms`）仅反映 Guest 系统调用和内核空转开销。
+   - **node2 TCP（`VWC=1`）**。对 `ext4` 上的可写文件 `~/tcp_pool.img`，[服务端](../../host-b-agent/src/scope_remote_agent_tcp.c#L208) 通过 `w->buf[525] = !b->ro` 上报 `VWC=1`。仓库内 `build/tcp-fpga/qwrite-20261229-180359/proxy.log` 记录了 51 条 `qid=1` 零字节完成。其中 `request=11..107` 的奇数号对应 `flush_4k_psync` 实际下发的 **49 条 NVMe Flush**，另外两条 `request=269`、`350` 分别来自后续 `4k_w_q8b8`、`256k_w_q4b4` 的 `end_fsync=1`，不计入本项。
+   - **延迟拆解**。TCP 的 fio `sync` 平均耗时为 **`4.274 ms`**（P50 `3.916 ms`、P99 `11.076 ms`）。这 49 条 Flush 的 [Proxy 计时区间](../../qemu/hw/misc/scope_fpga_vswitch.c#L6721)（`SUBMIT → COMPLETE`）涵盖 Host A 代理转发、TCP 往返、`node2` 的 `fdatasync(fd)` 及完成发布，平均 **`0.572 ms`（13.4%）**，中位数 `0.569 ms`，范围 `0.529–0.640 ms`。按均值相减，区间外约 **`3.702 ms`（86.6%）**，主要来自 50 MHz 香山 Guest 多执行一条完整 NVMe Flush 的系统调用、块层与驱动处理以及 Doorbell/CQE/INTx 往返。
+
+   因此，同样写入 50 笔，TCP 的设备侧命令总数接近翻倍（**99 vs 50**，即 50 写加 49 条 Flush 对比 B4 的 50 写）。仅凭 fio 的 `sync` 差距不能推断 SATA `fdatasync` 慢一个数量级。该持久化语义与延迟分层差异直接支撑后续异构池调配与响应时序控制。
+
 3. **双端代理 CPU 开销低**：21 项实测中，Host A（`132` QEMU `remote-tcp` 代理）窗口单核 CPU 占用为 **10.68%–33.84%**（大块写因 BAR2 C2H 搬运偏高，读与小块在 10.7%–21.0%），Host B（`node2` `semantic-tcp`）单核 CPU 占用仅 **0.27%–1.41%**。
 
 ### 数据来源与限制
 
 - [逐次测试摘要](133_fio_summary.csv) 共记录 114 条结构化样本（板载 48 条 + B3 + B4 + TCP 21 条），保留原始文件名、批次状态、样本数、运行时间、带宽、IOPS、平均/P50/P99 延迟、sync 次数及 TCP 两侧 CPU 采样。`scripts/sw/tcp_compare.py` 直接由 `132` 本地归档与本次 `build/tcp-fpga/*/PASS` 重建，未修改任何历史归档。
 - 板载取 `fio-provenance.csv` 对应的 48 份 60 秒原始 JSON（无同条件并发及逐笔 Flush 测量）。B3 和 B4 沿用 130、131 归档的固定次数批次（B4 的 16/64/256 KiB 顺序写来自 R1c trace 轮）。
+- `133_fio_summary.csv` 中 4 条 `batch=failed` 样本沿用[报告 131](131_SCOPE_P5完整4档读写曲线与写Flush闭环_B3B4冻结验收_20261227.md) 的取样口径。B4 `write_4k` 来自 `remote-batch-20261227-223914`、`remote-batch-20261227-224116`、`remote-batch-20261227-224319`，B3 `256k_q4b4` 来自 `batch-20261227-212818`（另有 `ok` 批次 `batch-20261227-213635`）。各批次均因后续用例触发香山 60 s `fio_timeout`，导致 `result.json` 将整批标为 `failed`。上述子用例均已完成预定 I/O（B4 各 200 笔、B3 40 笔），`job.error=0`，且 B4 三次吞吐高度一致（`0.6331 / 0.6336 / 0.6305 MiB/s`），故保留这 4 条样本并在 CSV 中照录原批次状态。
 - Q1 读写采用 `io_uring`、`direct=1`、`offset=1G`、`size=32G`、`numjobs=1`；并发点采用 `iodepth=batch_submit=batch_complete`；普通写启用 `end_fsync=1`；`flush_4k_psync` 采用 `psync` + `fsync=1`（50 笔写产生 49 个独立 `sync` 样本；对比表延迟栏为写延迟 `write.lat_ns.mean`，不含单独统计的 `sync.lat_ns.mean`）。
 - 两侧 CPU 百分比按进程累计 CPU 秒数差除以对应墙钟窗口（100% = 1 个逻辑核），窗口包含 Guest 命令回显与状态确认，Host B 另含 SSH 采样边界开销，供工程量级参考。
 
